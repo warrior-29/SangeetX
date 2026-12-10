@@ -3738,24 +3738,6 @@ function startHeartbeat(){
   }, 8000);
 }
 
-/* ============ SEARCH ============ */
-const searchModal=document.getElementById('searchModal');
-document.getElementById('searchBtn').addEventListener('click',()=>{
-  searchModal.classList.add('active');
-  setTimeout(()=>document.getElementById('searchInput').focus(),100);
-});
-document.getElementById('closeSearch').addEventListener('click',()=>searchModal.classList.remove('active'));
-
-let searchTimeout;
-document.getElementById('searchInput').addEventListener('input',(e)=>{
-  clearTimeout(searchTimeout);
-  const q=e.target.value.trim();
-  if(q.length<2){document.getElementById('searchResults').innerHTML='<p class="search-hint">Start typing...</p>';return;}
-  searchTimeout=setTimeout(()=>searchSongs(q),250);
-});
-
-let searchResultsData = [];
-let searchAbort = null;
 async function searchSongs(query){
   const results=document.getElementById('searchResults');
   if(!isOnline){results.innerHTML='<p class="search-hint">📴 Search needs internet</p>';return;}
@@ -3764,8 +3746,16 @@ async function searchSongs(query){
   searchAbort = new AbortController();
   try{
     const res=await fetch('/api/search?q='+encodeURIComponent(query),{signal:searchAbort.signal});
-    const data=await res.json();
-    if(!data.results||data.results.length===0){results.innerHTML='<p class="search-hint">No results found</p>';return;}
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if(!res.ok){
+      results.innerHTML=`<p class="search-hint">⚠️ ${esc(data.error || ('Server error ' + res.status))}</p>`;
+      return;
+    }
+    if(!data.results||data.results.length===0){
+      results.innerHTML=`<p class="search-hint">${data.error ? '⚠️ ' + esc(data.error) : 'No results found'}</p>`;
+      return;
+    }
     searchResultsData = data.results;
     results.innerHTML=data.results.map((s,i)=>`
       <div class="song-item" data-idx="${i}">
@@ -3780,7 +3770,10 @@ async function searchSongs(query){
     results.querySelectorAll('.song-item').forEach(el=>{
       el.addEventListener('click',()=>selectSong(searchResultsData[parseInt(el.dataset.idx)]));
     });
-  }catch(e){if(e.name==='AbortError')return;results.innerHTML='<p class="search-hint">Search failed</p>';}
+  }catch(e){
+    if(e.name==='AbortError')return;
+    results.innerHTML='<p class="search-hint">⚠️ Server se connect nahi ho paya. Internet check karo.</p>';
+  }
 }
 
 function selectSong(song){
