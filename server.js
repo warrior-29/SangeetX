@@ -175,7 +175,6 @@ const SEARCH_CACHE_TTL = 5 * 60 * 1000;
 const similarCache = new Map();
 const SIMILAR_TTL = 10 * 60 * 1000;
 
-// Free Vercel APIs ko cold start me time lagta hai, isliye 4s se badha diya
 const API_TIMEOUT = 8000;
 
 const AUTO_DJ_PLAYLIST = [
@@ -845,6 +844,12 @@ app.post('/api/admin/clearAnnounce', (req, res) => {
 });
 
 // ===================== SONG SEARCH =====================
+//
+// Raaste (order me):
+//  1. JioSaavn ki apni website API seedha (naya, kisi wrapper pe depend nahi)
+//  2. Purani 3 wrapper APIs (agar zinda hain to)
+//  3. Optional: SAAVN_API_URLS env me di hui apni API
+//  4. Sab fail ho to iTunes ke 30s previews (last resort)
 
 const mapDev = s => ({
   id: s.id,
@@ -866,59 +871,128 @@ const mapNine = s => ({
   audioUrl: s.media_url || s.download_url
 });
 
-// Providers. Apni self-hosted / working saavn.dev-compatible API lagani ho to
-// env me SAAVN_API_URLS set karo, comma separated. Example:
-// SAAVN_API_URLS=https://my-saavn-api.vercel.app,https://another.example.com
+const mapItunes = s => ({
+  id: 'itunes-' + s.trackId,
+  title: s.trackName,
+  artist: s.artistName || 'Unknown',
+  duration: 30,
+  image: s.artworkUrl100 ? s.artworkUrl100.replace('100x100', '300x300') : undefined,
+  audioUrl: s.previewUrl
+});
+
+function decodeHtml(str) {
+  return String(str || '')
+    .replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&#039;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+}
+
+const JIOSAAVN_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+  'Accept': 'application/json, text/plain, */*',
+  'Accept-Language': 'en-IN,en;q=0.9,hi;q=0.8',
+  'Cookie': 'L=hindi%2Cenglish; gdpr_acceptance=true'
+};
+
+// JioSaavn ki apni website API. Search me encrypted_media_url milta hai, use
+// generateAuthToken se seedha playable signed URL me badalte hain (decrypt nahi chahiye).
+async function fetchJioSaavnDirect(query, limit) {
+  const r = await axios.get('https://www.jiosaavn.com/api.php', {
+    params: {
+      __call: 'search.getResults', _format: 'json', _marker: '0',
+      api_version: '4', ctx: 'web6dot0', n: limit, p: 1, q: query
+    },
+    timeout: API_TIMEOUT,
+    headers: JIOSAAVN_HEADERS
+  });
+  const raw = Array.isArray(r.data?.results) ? r.data.results : [];
+  const songs = raw.filter(s => s && s.id && (!s.type || s.type === 'song')).slice(0, Math.min(limit, 12));
+  if (!songs.length) return [];
+
+  const resolved = await Promise.allSettled(songs.map(async s => {
+    const enc = s.more_info?.encrypted_media_url;
+    if (!enc) return null;
+    const a = await axios.get('https://www.jiosaavn.com/api.php', {
+      params: {
+        __call: 'song.generateAuthToken', url: enc, bitrate: '160',
+        api_version: '4', _format: 'json', ctx: 'web6dot0', _marker: '0'
+      },
+      timeout: API_TIMEOUT,
+      headers: JIOSAAVN_HEADERS
+    });
+    let audioUrl = a.data?.auth_url;
+    if (!audioUrl || typeof audioUrl !== 'string') return null;
+    if (audioUrl.startsWith('http://')) audioUrl = 'https://' + audioUrl.slice(7);
+    const artists = s.more_info?.artistMap?.primary_artists;
+    return {
+      id: String(s.id),
+      title: decodeHtml(s.title || s.song),
+      artist: decodeHtml(
+        (Array.isArray(artists) && artists.length ? artists.map(x => x.name).join(', ') : '') ||
+        s.more_info?.music || s.subtitle || 'Unknown'
+      ),
+      duration: parseInt(s.more_info?.duration) || 0,
+      image: s.image ? String(s.image).replace('150x150', '500x500').replace('50x50', '500x500') : undefined,
+      audioUrl
+    };
+  }));
+  return resolved
+    .map(x => (x.status === 'fulfilled' ? x.value : null))
+    .filter(s => s && s.audioUrl && s.id && s.title);
+}
+
+async function fetchItunes(query, limit) {
+  const r = await axios.get('https://itunes.apple.com/search', {
+    params: { term: query, entity: 'song', limit, country: 'IN' },
+    timeout: API_TIMEOUT
+  });
+  return (r.data?.results || []).map(mapItunes)
+    .filter(s => s.id && s.title && s.audioUrl && String(s.audioUrl).startsWith('https://'));
+}
+
 const extraSaavnBases = String(process.env.SAAVN_API_URLS || '')
   .split(',').map(v => v.trim().replace(/\/+$/, '')).filter(Boolean);
 
-function buildProviders(q, limit) {
+function buildProviders(query, limit) {
+  const q = encodeURIComponent(query);
+  const viaUrl = (url, pickFn) => async () => {
+    const r = await axios.get(url, {
+      timeout: API_TIMEOUT,
+      headers: { 'User-Agent': 'Mozilla/5.0 (SangeetX)', 'Accept': 'application/json' }
+    });
+    return pickFn(r.data).filter(s => s && s.audioUrl && s.id);
+  };
+
   const list = [
-    { name: 'saavn.dev',
-      url: `https://saavn.dev/api/search/songs?query=${q}&limit=${limit}`,
-      pick: d => (d?.data?.results || []).map(mapDev) },
-    { name: 'saavnapi-nine',
-      url: `https://saavnapi-nine.vercel.app/result?query=${q}`,
-      pick: d => (Array.isArray(d) ? d : []).map(mapNine) },
-    { name: 'harsh-patel',
-      url: `https://jiosaavn-api-2-harsh-patel.vercel.app/search/songs?query=${q}`,
-      pick: d => (d?.data?.results || d?.results || []).map(mapDev) }
+    { name: 'jiosaavn-direct', run: () => fetchJioSaavnDirect(query, limit) },
+    { name: 'saavn.dev', run: viaUrl(`https://saavn.dev/api/search/songs?query=${q}&limit=${limit}`,
+        d => (d?.data?.results || []).map(mapDev)) },
+    { name: 'saavnapi-nine', run: viaUrl(`https://saavnapi-nine.vercel.app/result?query=${q}`,
+        d => (Array.isArray(d) ? d : []).map(mapNine)) },
+    { name: 'harsh-patel', run: viaUrl(`https://jiosaavn-api-2-harsh-patel.vercel.app/search/songs?query=${q}`,
+        d => (d?.data?.results || d?.results || []).map(mapDev)) }
   ];
   extraSaavnBases.forEach((base, i) => {
     list.push({
       name: `custom-${i + 1}`,
-      url: `${base}/api/search/songs?query=${q}&limit=${limit}`,
-      pick: d => (d?.data?.results || d?.results || []).map(mapDev)
+      run: viaUrl(`${base}/api/search/songs?query=${q}&limit=${limit}`,
+        d => (d?.data?.results || d?.results || []).map(mapDev))
     });
   });
   return list;
 }
 
-// Sab providers ek saath, successful results merge. Har provider ka status log hota hai.
-// Agar sab fail ho jayein to error throw hota hai (taaki frontend ko asli error dikhe).
 async function fetchSongList(query, limit = 15) {
-  const q = encodeURIComponent(query);
-  const providers = buildProviders(q, limit);
+  const providers = buildProviders(query, limit);
+  const results = await Promise.allSettled(providers.map(p => p.run()));
 
-  const results = await Promise.allSettled(providers.map(async p => {
-    const r = await axios.get(p.url, {
-      timeout: API_TIMEOUT,
-      headers: { 'User-Agent': 'Mozilla/5.0 (SangeetX)', 'Accept': 'application/json' }
-    });
-    return p.pick(r.data).filter(s => s && s.audioUrl && s.id);
-  }));
-
-  let failed = 0;
   results.forEach((r, i) => {
     if (r.status === 'rejected') {
-      failed++;
       const status = r.reason?.response?.status;
       console.log(`❌ Provider "${providers[i].name}" failed for "${query}": ${status ? 'HTTP ' + status : r.reason?.message}`);
     } else {
       console.log(`✅ Provider "${providers[i].name}": ${r.value.length} results for "${query}"`);
     }
   });
-  if (failed === providers.length) throw new Error('All music providers failed');
 
   const merged = results.flatMap(r => r.status === 'fulfilled' ? r.value : []);
   const unique = [];
@@ -927,7 +1001,19 @@ async function fetchSongList(query, limit = 15) {
     if (unique.some(existing => isSameTrack(existing, song))) continue;
     unique.push(song);
   }
-  return unique.slice(0, limit);
+  if (unique.length) return unique.slice(0, limit);
+
+  // Sab Saavn raaste fail: iTunes preview (30s) last resort
+  try {
+    const fallback = await fetchItunes(query, limit);
+    console.log(`🍎 iTunes fallback: ${fallback.length} results for "${query}" (sirf 30s preview)`);
+    if (fallback.length) return fallback;
+  } catch (e) {
+    console.log('❌ iTunes fallback failed:', e.message);
+  }
+
+  if (results.every(r => r.status === 'rejected')) throw new Error('All music providers failed');
+  return [];
 }
 
 function cacheSet(map, key, data, max) {
@@ -935,7 +1021,6 @@ function cacheSet(map, key, data, max) {
   if (map.size > max) map.delete(map.keys().next().value);
 }
 
-// Internal use (Auto DJ, skip, next): fail hone par null, crash nahi
 async function searchSong(query) {
   const cacheKey = query.toLowerCase().trim();
   const cached = searchCache.get(cacheKey);
@@ -2124,7 +2209,6 @@ setInterval(() => {
 }, 60000).unref?.();
 
 app.get('/api/search', async (req, res) => {
-  // trust proxy ON hai, isliye req.ip asli client IP deta hai (sab users ek bucket me nahi ginte)
   const ip = req.ip || 'unknown';
   const now = Date.now();
   const requestWindow = searchRequestWindows.get(ip);
@@ -2154,7 +2238,6 @@ app.get('/api/search', async (req, res) => {
     cacheSet(searchCache, cacheKey, songs, 200);
     return res.json({ results: songs });
   }
-  // Providers chale par is query ka koi result nahi mila (error nahi hai)
   res.json({ results: [] });
 });
 
