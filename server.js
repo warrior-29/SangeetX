@@ -170,7 +170,7 @@ const IDLE_TIMEOUT = 2 * 60 * 1000;
 const DISCONNECT_GRACE = 30 * 1000;
 
 const searchCache = new Map();
-const SEARCH_CACHE_TTL = 5 * 60 * 1000;
+const SEARCH_CACHE_TTL = 30 * 1000;
 
 const similarCache = new Map();
 const SIMILAR_TTL = 10 * 60 * 1000;
