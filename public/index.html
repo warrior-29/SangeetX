@@ -1488,6 +1488,8 @@ refreshIcons();
 
 /* ============ STATE ============ */
 let socket = null;
+// Apna Vercel deployed URL yahan daalo (Itz-Anya/Saavn-Api deploy karne ke baad)
+const API_BASE = 'https://tumhara-project.vercel.app/api';
 let roomId = null;
 let userName = null;
 let isOwner = false;
@@ -3806,41 +3808,113 @@ document.addEventListener('keydown', event => {
   }
 });
 
-async function searchSongs(query){
-  const results=document.getElementById('searchResults');
-  if(!isOnline){results.innerHTML='<p class="search-hint">📴 Search needs internet</p>';return;}
-  results.innerHTML='<p class="search-hint">Searching...</p>';
-  if (searchAbort) searchAbort.abort();
-  searchAbort = new AbortController();
-  try{
-    const res=await fetch('/api/search?q='+encodeURIComponent(query),{signal:searchAbort.signal});
-    let data = {};
-    try { data = await res.json(); } catch (_) {}
-    if(!res.ok){
-      results.innerHTML=`<p class="search-hint">⚠️ ${esc(data.error || ('Server error ' + res.status))}</p>`;
+async function searchSongs(query) {
+  if (!query || query.trim().length < 2) return;
+  
+  const resultsContainer = document.getElementById('searchResults');
+  resultsContainer.innerHTML = '<p class="search-hint">Searching...</p>';
+  
+  try {
+    const res = await fetch(`${API_BASE}/search/songs?query=${encodeURIComponent(query)}&limit=15`);
+    const json = await res.json();
+    
+    // Itz-Anya API ka format: { success: true, data: { results: [...] } }
+    const results = json.data?.results || [];
+    
+    if (results.length === 0) {
+      resultsContainer.innerHTML = '<p class="search-hint">No songs found.</p>';
       return;
     }
-    if(!data.results||data.results.length===0){
-      results.innerHTML=`<p class="search-hint">${data.error ? '⚠️ ' + esc(data.error) : 'No results found'}</p>`;
-      return;
-    }
-    searchResultsData = data.results;
-    results.innerHTML=data.results.map((s,i)=>`
-      <div class="song-item" data-idx="${i}">
-        <img src="${esc(s.image||'')}" onerror="this.style.opacity='0.3'">
+    
+    resultsContainer.innerHTML = '';
+    results.forEach(song => {
+      const div = document.createElement('div');
+      div.className = 'song-item';
+      
+      // Image URL nikaalein (API alag-alag format de sakta hai)
+      let imgUrl = '';
+      if (song.image && Array.isArray(song.image)) {
+        imgUrl = song.image[song.image.length - 1]?.url || song.image[0]?.url || '';
+      }
+      
+      const title = song.name || song.title || 'Unknown';
+      const artist = song.primaryArtists || song.artist || 'Unknown Artist';
+      
+      div.innerHTML = `
+        <img src="${imgUrl}" alt="" onerror="this.style.display='none'">
         <div class="song-item-info">
-          <div class="song-item-title">${esc(s.title)}</div>
-          <div class="song-item-artist">${esc(s.artist)}</div>
+          <div class="song-item-title">${title}</div>
+          <div class="song-item-artist">${artist}</div>
         </div>
-        <div class="song-item-duration">${fmt(s.duration)}</div>
-      </div>
-    `).join('');
-    results.querySelectorAll('.song-item').forEach(el=>{
-      el.addEventListener('click',()=>selectSong(searchResultsData[parseInt(el.dataset.idx)]));
+      `;
+      
+      div.onclick = () => playSongFromSearch(song);
+      resultsContainer.appendChild(div);
     });
-  }catch(e){
-    if(e.name==='AbortError')return;
-    results.innerHTML='<p class="search-hint">⚠️ Server se connect nahi ho paya. Internet check karo.</p>';
+    
+  } catch (err) {
+    console.error('Search error:', err);
+    resultsContainer.innerHTML = '<p class="search-hint">Search failed. Check API.</p>';
+  }
+}
+
+async function playSongFromSearch(song) {
+  try {
+    const songId = song.id;
+    if (!songId) {
+      showToast('Song ID not found', 'error');
+      return;
+    }
+    
+    // Song ID se full details nikaalein (download URL ke liye)
+    const res = await fetch(`${API_BASE}/songs?ids=${songId}`);
+    const json = await res.json();
+    
+    const fullSong = json.data?.[0];
+    if (!fullSong) {
+      showToast('Song details not available', 'error');
+      return;
+    }
+    
+    // Download URL nikaalein (API decrypted URL deta hai [citation:1])
+    let audioUrl = null;
+    
+    if (fullSong.downloadUrl && Array.isArray(fullSong.downloadUrl)) {
+      audioUrl = fullSong.downloadUrl[fullSong.downloadUrl.length - 1]?.url;
+    } else if (fullSong.downloadLinks && Array.isArray(fullSong.downloadLinks)) {
+      audioUrl = fullSong.downloadLinks[fullSong.downloadLinks.length - 1]?.url;
+    }
+    
+    if (!audioUrl) {
+      showToast('No playable URL found', 'error');
+      return;
+    }
+    
+    // Audio play karein (ye user click ke andar hai, isliye browser allow karega)
+    audio.src = audioUrl;
+    
+    // UI update karein
+    document.getElementById('songTitle').textContent = fullSong.name || fullSong.title || 'Unknown';
+    document.getElementById('songArtist').textContent = fullSong.primaryArtists || fullSong.artist || '';
+    
+    // Album art update karein
+    let imgUrl = '';
+    if (fullSong.image && Array.isArray(fullSong.image)) {
+      imgUrl = fullSong.image[fullSong.image.length - 1]?.url || '';
+    }
+    if (imgUrl) {
+      document.getElementById('albumArt').innerHTML = `<img src="${imgUrl}" alt="">`;
+    }
+    
+    await audio.play();
+    document.getElementById('playBtn').dataset.state = 'playing';
+    document.getElementById('searchModal').classList.remove('active');
+    
+    showToast(`Playing: ${fullSong.name || fullSong.title}`, 'success');
+    
+  } catch (err) {
+    console.error('Play error:', err);
+    showToast('Could not play. Try another song.', 'error');
   }
 }
 
