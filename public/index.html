@@ -3751,6 +3751,61 @@ function startHeartbeat(){
   }, 8000);
 }
 
+
+// Search UI wiring: the modal and its controls must be connected explicitly.
+const searchBtn = document.getElementById('searchBtn');
+const searchModal = document.getElementById('searchModal');
+const searchInput = document.getElementById('searchInput');
+const closeSearchBtn = document.getElementById('closeSearch');
+let searchInputTimer = null;
+let searchAbort = null;
+let searchResultsData = [];
+
+function openSongSearch() {
+  if (!searchModal || !searchInput) return;
+  searchModal.classList.add('active');
+  searchInput.focus();
+}
+
+function closeSongSearch() {
+  if (!searchModal || !searchInput) return;
+  searchModal.classList.remove('active');
+  searchInput.value = '';
+  clearTimeout(searchInputTimer);
+  if (searchAbort) searchAbort.abort();
+  const results = document.getElementById('searchResults');
+  if (results) results.innerHTML = '<p class="search-hint">Start typing...</p>';
+}
+
+searchBtn?.addEventListener('click', openSongSearch);
+closeSearchBtn?.addEventListener('click', closeSongSearch);
+searchInput?.addEventListener('input', () => {
+  clearTimeout(searchInputTimer);
+  const query = searchInput.value.trim();
+  if (!query) {
+    if (searchAbort) searchAbort.abort();
+    const results = document.getElementById('searchResults');
+    if (results) results.innerHTML = '<p class="search-hint">Start typing...</p>';
+    return;
+  }
+  searchInputTimer = setTimeout(() => searchSongs(query), 300);
+});
+searchInput?.addEventListener('keydown', event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    clearTimeout(searchInputTimer);
+    const query = searchInput.value.trim();
+    if (query) searchSongs(query);
+  } else if (event.key === 'Escape') {
+    closeSongSearch();
+  }
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && searchModal?.classList.contains('active')) {
+    closeSongSearch();
+  }
+});
+
 async function searchSongs(query){
   const results=document.getElementById('searchResults');
   if(!isOnline){results.innerHTML='<p class="search-hint">📴 Search needs internet</p>';return;}
