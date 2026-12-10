@@ -1479,7 +1479,7 @@ input:checked + .slider:before { transform:translateX(16px); }
 </div>
 
 <div id="reactionLayer" class="reaction-layer"></div>
-<audio id="audioPlayer" preload="auto" crossorigin="anonymous" playsinline></audio>
+<audio id="audioPlayer" preload="auto" playsinline></audio>
 
 <script src="/socket.io/socket.io.js"></script>
 <script>
@@ -1566,16 +1566,28 @@ let mentionActiveIndex = 0;
 let mentionItems = [];
 
 function initAudioContext() {
-  if (audioContext) return;
   try {
-    audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    analyser = audioContext.createAnalyser();
-    analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.8;
-    sourceNode = audioContext.createMediaElementSource(audio);
-    sourceNode.connect(analyser);
-    analyser.connect(audioContext.destination);
-  } catch (e) {}
+    if (!audioContext) {
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      analyser = audioContext.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.8;
+    }
+
+    // External signed music-CDN URLs often do not grant CORS access.
+    // Do not route those through WebAudio: that can silence otherwise playable
+    // cross-origin media. Leave them on the browser's native audio output.
+    if (!sourceNode && audio.currentSrc) {
+      const sourceUrl = new URL(audio.currentSrc, window.location.href);
+      if (sourceUrl.origin === window.location.origin) {
+        sourceNode = audioContext.createMediaElementSource(audio);
+        sourceNode.connect(analyser);
+        analyser.connect(audioContext.destination);
+      }
+    }
+  } catch (e) {
+    // Native <audio> playback remains available if WebAudio is unavailable.
+  }
 }
 
 /* ============ AUDIO MODE ============ */
@@ -3464,8 +3476,9 @@ async function loadTrack(track, position = 0, autoPlay = false) {
   if (track.image) updateDynamicBackground(track.image);
   updateMood(track.title, track.artist);
   audio.playbackRate = 1.0;
+  // Keep signed third-party CDN streams in native media mode (no CORS mode).
+  audio.removeAttribute('crossorigin');
   audio.src = track.audioUrl;
-  audio.crossOrigin = 'anonymous';
   audio.load();
 
   let posSet = false;
